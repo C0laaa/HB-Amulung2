@@ -254,18 +254,34 @@ export default function App() {
     } catch (e) {}
     return {
       openingTime: '8:00 AM',
-      closingTime: '2:00 PM',
+      closingTime: '8:30 PM',
       isOpenManualOverride: 'auto',
       address: 'Zone 5, Calamagui, Amulung, Cagayan'
     };
   });
+
+  const storeConfigRef = useRef<StoreConfig>(storeConfig);
+  useEffect(() => {
+    storeConfigRef.current = storeConfig;
+  }, [storeConfig]);
 
   const applyStoreConfigIfNewer = (incoming?: StoreConfig | null) => {
     if (!incoming || !incoming.openingTime || !incoming.closingTime) return;
     setStoreConfig((prev) => {
       const prevTs = prev.updatedAtMs || 0;
       const incomingTs = incoming.updatedAtMs || 0;
-      if (prevTs > 0 && incomingTs > 0 && incomingTs < prevTs) {
+      // Reject older or untimestamped updates when we already have a newer timestamped config
+      if (prevTs > 0 && incomingTs < prevTs) {
+        return prev;
+      }
+      // Also avoid pointless state churn if identical
+      if (
+        prev.openingTime === incoming.openingTime &&
+        prev.closingTime === incoming.closingTime &&
+        (prev.isOpenManualOverride || 'auto') === (incoming.isOpenManualOverride || 'auto') &&
+        (prev.address || '') === (incoming.address || '') &&
+        prevTs === incomingTs
+      ) {
         return prev;
       }
       try {
@@ -281,6 +297,7 @@ export default function App() {
       updatedAtMs: Date.now()
     };
     setStoreConfig(stampedConfig);
+    storeConfigRef.current = stampedConfig;
     try {
       localStorage.setItem('honey_bakes_store_config', JSON.stringify(stampedConfig));
       const channel = new BroadcastChannel('honey_bakes_store_config_channel');
@@ -312,8 +329,11 @@ export default function App() {
           (snap) => {
             if (snap.exists()) {
               const data = snap.data() as StoreConfig;
+              const incomingTs = data?.updatedAtMs || 0;
+              const currentTs = storeConfigRef.current.updatedAtMs || 0;
               applyStoreConfigIfNewer(data);
-              if (data && data.openingTime && data.closingTime) {
+              // Only mirror Firestore -> server relay if Firestore copy is strictly newer (never push stale untimestamped docs)
+              if (data && data.openingTime && data.closingTime && incomingTs > 0 && incomingTs >= currentTs) {
                 relaySaveStoreConfig(data).catch(() => {});
               }
             }
@@ -686,6 +706,12 @@ export default function App() {
       if (event.type === 'snapshot') {
         if (event.storeConfig) {
           applyStoreConfigIfNewer(event.storeConfig);
+        } else if (localStorage.getItem('honey_bakes_role') === 'admin' && storeConfigRef.current.openingTime && storeConfigRef.current.closingTime) {
+          // Seed relay from admin's active storeConfig if server doesn't have one yet
+          relaySaveStoreConfig({
+            ...storeConfigRef.current,
+            updatedAtMs: storeConfigRef.current.updatedAtMs || Date.now()
+          }).catch(() => {});
         }
         if (event.deletedIds && event.deletedIds.length > 0) {
           event.deletedIds.forEach((id) => deletedOrderIdsRef.current.add(id));
