@@ -43,6 +43,27 @@ import {
   limit,
   writeBatch
 } from './lib/firebase';
+import {
+  isFirestoreQuotaError,
+  markFirestoreQuotaExceeded,
+  isFirestoreInQuotaCooldown,
+  clearFirestoreQuotaCooldown,
+  loadDeletedOrderIds,
+  saveDeletedOrderIds,
+  addDeletedOrderId,
+  removeDeletedOrderId,
+  loadOrdersFromLocalStorage,
+  saveOrdersToLocalStorage,
+  mergeOrders,
+  postOrdersBroadcast,
+  listenOrdersBroadcast,
+  relayUpsertOrder,
+  relaySyncBatchOrders,
+  relayPatchOrder,
+  relayDeleteOrder,
+  relayClearOrders,
+  subscribeToOrderRelay
+} from './utils/orderRelay';
 
 function sanitizeForFirestore<T>(data: T): T {
   if (data === undefined) {
@@ -207,19 +228,14 @@ export default function App() {
   const [showHeartAlert, setShowHeartAlert] = useState<boolean>(false);
 
   // Admin & Orders States
-  const [orders, setOrders] = useState<Order[]>(() => {
-    try {
-      const saved = localStorage.getItem('honey_bakes_orders');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch (e) {
-      console.error('Failed to load orders from localStorage:', e);
-    }
-    return [];
-  });
+  const [orders, setOrders] = useState<Order[]>(() => loadOrdersFromLocalStorage());
+  const ordersRef = useRef<Order[]>(orders);
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const deletedOrderIdsRef = useRef<Set<string>>(loadDeletedOrderIds());
+  const syncInFlightRef = useRef<boolean>(false);
 
   // Real-time Notification States
   const [adminNotifications, setAdminNotifications] = useState<AdminNotification[]>([]);
@@ -485,30 +501,57 @@ export default function App() {
     }
   };
 
-  // Helper to sync order changes across tabs & local storage
+  // Helper to sync order changes across tabs & safe local storage
   const broadcastOrdersUpdate = (updatedOrders: Order[]) => {
+    saveOrdersToLocalStorage(updatedOrders);
     try {
-      localStorage.setItem('honey_bakes_orders', JSON.stringify(updatedOrders));
       window.dispatchEvent(new Event('honey_bakes_orders_changed'));
     } catch (e) {
-      console.warn('Failed to save orders to localStorage:', e);
+      console.warn('Failed to dispatch local orders event:', e);
     }
   };
 
-  // Subscribe to local storage & cross-tab events for real-time synchronization
+  // Helper to flush any orders that failed to save to Firestore once quota resets
+  const flushPendingOrdersToFirestore = async (candidateOrders: Order[]) => {
+    if (!db || syncInFlightRef.current || isFirestoreInQuotaCooldown()) return;
+    const unsynced = candidateOrders.filter(
+      (o) => !o.firestoreSynced && !deletedOrderIdsRef.current.has(o.id)
+    );
+    if (unsynced.length === 0) return;
+
+    syncInFlightRef.current = true;
+    try {
+      for (const order of unsynced.slice(0, 5)) {
+        if (isFirestoreInQuotaCooldown()) break;
+        try {
+          await setDoc(doc(db, 'orders', order.id), sanitizeForFirestore({ ...order, firestoreSynced: true }));
+          clearFirestoreQuotaCooldown();
+          const syncedAt = Date.now();
+          setOrders((prev) => {
+            const next = prev.map((o) =>
+              o.id === order.id ? { ...o, firestoreSynced: true, updatedAtMs: Math.max(o.updatedAtMs || 0, syncedAt) } : o
+            );
+            saveOrdersToLocalStorage(next);
+            return next;
+          });
+          relayPatchOrder(order.id, { firestoreSynced: true });
+        } catch (err) {
+          if (isFirestoreQuotaError(err)) {
+            markFirestoreQuotaExceeded();
+          }
+          break;
+        }
+      }
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  };
+
+  // Subscribe to local storage, BroadcastChannel, and cross-tab events for instant sync
   useEffect(() => {
     const syncOrdersFromStorage = () => {
-      try {
-        const saved = localStorage.getItem('honey_bakes_orders');
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            setOrders(parsed);
-          }
-        }
-      } catch (e) {
-        console.warn('Error reading orders from localStorage sync:', e);
-      }
+      const parsed = loadOrdersFromLocalStorage();
+      setOrders((prev) => mergeOrders(prev, parsed, deletedOrderIdsRef.current));
     };
 
     const syncMenuFromStorage = () => {
@@ -532,38 +575,123 @@ export default function App() {
       if (e.key === 'honey_bakes_menu_items') {
         syncMenuFromStorage();
       }
+      if (e.key === 'honey_bakes_deleted_order_ids') {
+        deletedOrderIdsRef.current = loadDeletedOrderIds();
+        setOrders((prev) => prev.filter((o) => !deletedOrderIdsRef.current.has(o.id)));
+      }
     };
+
+    const unsubscribeBroadcast = listenOrdersBroadcast((event) => {
+      if (event.type === 'upsert') {
+        deletedOrderIdsRef.current.delete(event.order.id);
+        setOrders((prev) => {
+          const next = mergeOrders(prev, [event.order], deletedOrderIdsRef.current);
+          saveOrdersToLocalStorage(next);
+          return next;
+        });
+      } else if (event.type === 'delete') {
+        deletedOrderIdsRef.current.add(event.id);
+        saveDeletedOrderIds(deletedOrderIdsRef.current);
+        setOrders((prev) => {
+          const next = prev.filter((o) => o.id !== event.id);
+          saveOrdersToLocalStorage(next);
+          return next;
+        });
+      } else if (event.type === 'clear') {
+        (event.clearedIds || []).forEach((id) => deletedOrderIdsRef.current.add(id));
+        saveDeletedOrderIds(deletedOrderIdsRef.current);
+        setOrders([]);
+        saveOrdersToLocalStorage([]);
+      } else if (event.type === 'snapshot') {
+        if (event.deletedIds) {
+          event.deletedIds.forEach((id) => deletedOrderIdsRef.current.add(id));
+          saveDeletedOrderIds(deletedOrderIdsRef.current);
+        }
+        setOrders((prev) => {
+          const next = mergeOrders(prev, event.orders, deletedOrderIdsRef.current);
+          saveOrdersToLocalStorage(next);
+          return next;
+        });
+      }
+    });
 
     window.addEventListener('storage', handleStorage);
     window.addEventListener('honey_bakes_orders_changed', syncOrdersFromStorage);
     window.addEventListener('honey_bakes_menu_items_changed', syncMenuFromStorage);
 
     return () => {
+      unsubscribeBroadcast();
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener('honey_bakes_orders_changed', syncOrdersFromStorage);
       window.removeEventListener('honey_bakes_menu_items_changed', syncMenuFromStorage);
     };
   }, []);
 
-  // Subscribe to real-time Firestore orders updates (falls back to local storage if quota hit)
+  // Subscribe to server-side Order Relay (SSE + polling fallback) so orders reach Admin
+  // across ALL devices even when Firestore quota is exhausted.
+  useEffect(() => {
+    // Push any local-only orders to the server relay on startup so nothing is trapped on one device
+    const initialLocal = loadOrdersFromLocalStorage();
+    if (initialLocal.length > 0) {
+      relaySyncBatchOrders(initialLocal).catch(() => {});
+    }
+
+    const unsubscribeRelay = subscribeToOrderRelay((event) => {
+      if (event.type === 'snapshot') {
+        if (event.deletedIds && event.deletedIds.length > 0) {
+          event.deletedIds.forEach((id) => deletedOrderIdsRef.current.add(id));
+          saveDeletedOrderIds(deletedOrderIdsRef.current);
+        }
+        setOrders((prev) => {
+          const next = mergeOrders(prev, event.orders, deletedOrderIdsRef.current);
+          saveOrdersToLocalStorage(next);
+          return next;
+        });
+      } else if (event.type === 'upsert') {
+        deletedOrderIdsRef.current.delete(event.order.id);
+        setOrders((prev) => {
+          const next = mergeOrders(prev, [event.order], deletedOrderIdsRef.current);
+          saveOrdersToLocalStorage(next);
+          return next;
+        });
+      } else if (event.type === 'delete') {
+        deletedOrderIdsRef.current.add(event.id);
+        saveDeletedOrderIds(deletedOrderIdsRef.current);
+        setOrders((prev) => {
+          const next = prev.filter((o) => o.id !== event.id);
+          saveOrdersToLocalStorage(next);
+          return next;
+        });
+      } else if (event.type === 'clear') {
+        (event.clearedIds || []).forEach((id) => deletedOrderIdsRef.current.add(id));
+        saveDeletedOrderIds(deletedOrderIdsRef.current);
+        setOrders([]);
+        saveOrdersToLocalStorage([]);
+      }
+    });
+
+    return () => unsubscribeRelay();
+  }, []);
+
+  // Subscribe to real-time Firestore orders updates and MERGE (never overwrite local/relay orders!)
   useEffect(() => {
     if (!db) return;
-    const ordersRef = collection(db, 'orders');
+    const ordersRefCol = collection(db, 'orders');
     const mockOrderIds = new Set(['HBC-2941', 'HBC-4832', 'HBC-9103', 'HBC-8012']);
     
     let unsubscribe: (() => void) | null = null;
     try {
-      const ordersQuery = query(ordersRef, limit(100));
+      const ordersQuery = query(ordersRefCol, limit(100));
       unsubscribe = onSnapshot(
         ordersQuery,
         (snapshot) => {
+          clearFirestoreQuotaCooldown();
           const fetchedOrders: Order[] = [];
           const nowLocal = new Date();
           const todayLocalStr = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
 
           snapshot.forEach((docSnap) => {
-            if (mockOrderIds.has(docSnap.id)) {
-              deleteDoc(doc(db, 'orders', docSnap.id)).catch(() => {});
+            if (mockOrderIds.has(docSnap.id) || deletedOrderIdsRef.current.has(docSnap.id)) {
               return;
             }
             const data = docSnap.data();
@@ -582,25 +710,37 @@ export default function App() {
               paymentVerified: data.paymentVerified || false,
               coordinates: data.coordinates,
               deliveryDistanceKm: data.deliveryDistanceKm,
-              deliveryFee: data.deliveryFee
+              deliveryFee: data.deliveryFee,
+              createdAtMs: typeof data.createdAtMs === 'number' ? data.createdAtMs : 0,
+              updatedAtMs: typeof data.updatedAtMs === 'number' ? data.updatedAtMs : 0,
+              firestoreSynced: true
             } as Order);
           });
 
-          // Sort orders descending by numeric ticket ID
-          fetchedOrders.sort((a, b) => {
-            const numA = parseInt(a.id.replace(/\D/g, ''), 10) || 0;
-            const numB = parseInt(b.id.replace(/\D/g, ''), 10) || 0;
-            return numB - numA;
+          setOrders((prev) => {
+            const merged = mergeOrders(prev, fetchedOrders, deletedOrderIdsRef.current);
+            saveOrdersToLocalStorage(merged);
+            // If Firestore is back online, flush any unsynced relay/local orders up to Firestore
+            flushPendingOrdersToFirestore(merged).catch(() => {});
+            return merged;
           });
 
-          setOrders(fetchedOrders);
-          broadcastOrdersUpdate(fetchedOrders);
+          // Also ensure the server relay has any orders fetched from Firestore
+          if (fetchedOrders.length > 0) {
+            relaySyncBatchOrders(fetchedOrders).catch(() => {});
+          }
         },
         (error) => {
-          console.warn('Firestore orders sync operating in fallback local mode:', error?.message || 'Quota or network pause');
+          if (isFirestoreQuotaError(error)) {
+            markFirestoreQuotaExceeded();
+          }
+          console.warn('Firestore orders sync operating via server relay fallback:', error?.message || 'Quota or network pause');
         }
       );
     } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaExceeded();
+      }
       console.warn('Firestore subscription notice:', err);
     }
 
@@ -646,11 +786,7 @@ export default function App() {
   }, [cart]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem('honey_bakes_orders', JSON.stringify(orders));
-    } catch (e) {
-      console.error('Failed to save orders to localStorage', e);
-    }
+    saveOrdersToLocalStorage(orders);
   }, [orders]);
 
   useEffect(() => {
@@ -803,6 +939,7 @@ export default function App() {
     const orderId = `HBC-${ticketNum}`;
 
     const now = new Date();
+    const nowMs = now.getTime();
     const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
@@ -821,12 +958,19 @@ export default function App() {
       paymentVerified: false,
       coordinates,
       deliveryDistanceKm,
-      deliveryFee
+      deliveryFee,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      firestoreSynced: false
     };
+
+    // Ensure order ID isn't blocked by a stale tombstone
+    deletedOrderIdsRef.current.delete(orderId);
+    removeDeletedOrderId(orderId);
 
     // Add real-time notification for Admin
     const adminNotif: AdminNotification = {
-      id: 'notif-' + Date.now(),
+      id: 'notif-' + nowMs,
       orderId,
       customerName: newOrder.customerName,
       serviceType,
@@ -836,55 +980,97 @@ export default function App() {
     };
     setAdminNotifications(prev => [adminNotif, ...prev]);
 
-    try {
-      const sanitizedOrder = sanitizeForFirestore(newOrder);
-      await setDoc(doc(db, 'orders', orderId), sanitizedOrder);
-    } catch (err) {
-      console.warn('Firestore save order skipped (quota/offline): saved locally', err);
-    }
+    // 1. Immediately update local state, localStorage & BroadcastChannel (never blocked by Firestore!)
+    setOrders(prev => {
+      const next = mergeOrders(prev, [newOrder], deletedOrderIdsRef.current);
+      broadcastOrdersUpdate(next);
+      return next;
+    });
+    postOrdersBroadcast({ type: 'upsert', order: newOrder });
+    setActiveOrderId(orderId);
+    setCart([]);
+    setIsCartOpen(true);
 
     // Request notification permission so customer receives status alerts when phone is locked
     if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
       requestNotificationPermission().catch(() => {});
     }
 
-    setOrders(prev => {
-      const next = [newOrder, ...prev.filter(o => o.id !== orderId)];
-      broadcastOrdersUpdate(next);
-      return next;
-    });
-    setActiveOrderId(orderId);
-    setCart([]);
-    setIsCartOpen(true);
+    // 2. Always deliver to the server-side relay so the Admin side receives the order
+    //    in real time across devices even when Firestore has hit its daily limit.
+    relayUpsertOrder(newOrder).catch(() => {});
+
+    // 3. In parallel (non-blocking), attempt to persist to Firestore as well
+    if (db && !isFirestoreInQuotaCooldown()) {
+      setDoc(doc(db, 'orders', orderId), sanitizeForFirestore({ ...newOrder, firestoreSynced: true }))
+        .then(() => {
+          clearFirestoreQuotaCooldown();
+          setOrders(prev => {
+            const next = prev.map(o =>
+              o.id === orderId ? { ...o, firestoreSynced: true } : o
+            );
+            saveOrdersToLocalStorage(next);
+            return next;
+          });
+          relayPatchOrder(orderId, { firestoreSynced: true }).catch(() => {});
+        })
+        .catch((err) => {
+          if (isFirestoreQuotaError(err)) {
+            markFirestoreQuotaExceeded();
+          }
+          console.warn('Firestore save order skipped (quota/offline): delivered via order relay', err);
+        });
+    }
   };
 
 
   const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
+    const updatedAtMs = Date.now();
     setOrders(prev => {
-      const next = prev.map(o => o.id === orderId ? { ...o, status } : o);
+      const next = prev.map(o => o.id === orderId ? { ...o, status, updatedAtMs } : o);
       broadcastOrdersUpdate(next);
       return next;
     });
-    updateDoc(doc(db, 'orders', orderId), { status }).catch(err => {
-      console.warn('Firestore update order status skipped (quota/offline): updated locally', err);
-    });
+    const updatedOrder = ordersRef.current.find(o => o.id === orderId);
+    if (updatedOrder) {
+      postOrdersBroadcast({ type: 'upsert', order: { ...updatedOrder, status, updatedAtMs } });
+    }
+    relayPatchOrder(orderId, { status, updatedAtMs }).catch(() => {});
+
+    if (db && !isFirestoreInQuotaCooldown()) {
+      updateDoc(doc(db, 'orders', orderId), { status, updatedAtMs }).catch(err => {
+        if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded();
+        console.warn('Firestore update order status skipped (quota/offline): updated via relay', err);
+      });
+    }
   };
 
   const handleTogglePaymentVerification = (orderId: string) => {
-    const target = orders.find(o => o.id === orderId);
+    const target = ordersRef.current.find(o => o.id === orderId);
     const newVerified = target ? !target.paymentVerified : true;
+    const updatedAtMs = Date.now();
 
     setOrders(prev => {
-      const next = prev.map(o => o.id === orderId ? { ...o, paymentVerified: newVerified } : o);
+      const next = prev.map(o => o.id === orderId ? { ...o, paymentVerified: newVerified, updatedAtMs } : o);
       broadcastOrdersUpdate(next);
       return next;
     });
-    updateDoc(doc(db, 'orders', orderId), { paymentVerified: newVerified }).catch(err => {
-      console.warn('Firestore payment verification update skipped (quota/offline): updated locally', err);
-    });
+    if (target) {
+      postOrdersBroadcast({ type: 'upsert', order: { ...target, paymentVerified: newVerified, updatedAtMs } });
+    }
+    relayPatchOrder(orderId, { paymentVerified: newVerified, updatedAtMs }).catch(() => {});
+
+    if (db && !isFirestoreInQuotaCooldown()) {
+      updateDoc(doc(db, 'orders', orderId), { paymentVerified: newVerified, updatedAtMs }).catch(err => {
+        if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded();
+        console.warn('Firestore payment verification update skipped (quota/offline): updated via relay', err);
+      });
+    }
   };
 
   const handleDeleteOrder = (orderId: string) => {
+    deletedOrderIdsRef.current.add(orderId);
+    addDeletedOrderId(orderId);
     setOrders(prev => {
       const next = prev.filter(o => o.id !== orderId);
       broadcastOrdersUpdate(next);
@@ -893,24 +1079,40 @@ export default function App() {
     if (activeOrderId === orderId) {
       setActiveOrderId(null);
     }
-    deleteDoc(doc(db, 'orders', orderId)).catch(err => {
-      console.warn('Firestore delete order skipped (quota/offline): deleted locally', err);
-    });
+    postOrdersBroadcast({ type: 'delete', id: orderId });
+    relayDeleteOrder(orderId).catch(() => {});
+
+    if (db && !isFirestoreInQuotaCooldown()) {
+      deleteDoc(doc(db, 'orders', orderId)).catch(err => {
+        if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded();
+        console.warn('Firestore delete order skipped (quota/offline): deleted via relay', err);
+      });
+    }
   };
 
   const handleClearAllOrders = async () => {
-    const currentOrders = [...orders];
+    const currentOrders = [...ordersRef.current];
+    const clearedIds = currentOrders.map(o => o.id);
+    clearedIds.forEach(id => deletedOrderIdsRef.current.add(id));
+    saveDeletedOrderIds(deletedOrderIdsRef.current);
+
     setOrders([]);
     broadcastOrdersUpdate([]);
     setActiveOrderId(null);
-    try {
-      const batch = writeBatch(db);
-      currentOrders.forEach(o => {
-        batch.delete(doc(db, 'orders', o.id));
-      });
-      await batch.commit();
-    } catch (err) {
-      console.warn('Firestore clear orders skipped (quota/offline): cleared locally', err);
+    postOrdersBroadcast({ type: 'clear', clearedIds });
+    relayClearOrders().catch(() => {});
+
+    if (db && !isFirestoreInQuotaCooldown()) {
+      try {
+        const batch = writeBatch(db);
+        currentOrders.forEach(o => {
+          batch.delete(doc(db, 'orders', o.id));
+        });
+        await batch.commit();
+      } catch (err) {
+        if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded();
+        console.warn('Firestore clear orders skipped (quota/offline): cleared via relay', err);
+      }
     }
   };
 
