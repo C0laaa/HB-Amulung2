@@ -62,6 +62,7 @@ import {
   relayPatchOrder,
   relayDeleteOrder,
   relayClearOrders,
+  relaySaveStoreConfig,
   subscribeToOrderRelay
 } from './utils/orderRelay';
 
@@ -259,50 +260,95 @@ export default function App() {
     };
   });
 
+  const applyStoreConfigIfNewer = (incoming?: StoreConfig | null) => {
+    if (!incoming || !incoming.openingTime || !incoming.closingTime) return;
+    setStoreConfig((prev) => {
+      const prevTs = prev.updatedAtMs || 0;
+      const incomingTs = incoming.updatedAtMs || 0;
+      if (prevTs > 0 && incomingTs > 0 && incomingTs < prevTs) {
+        return prev;
+      }
+      try {
+        localStorage.setItem('honey_bakes_store_config', JSON.stringify(incoming));
+      } catch (e) {}
+      return incoming;
+    });
+  };
+
   const handleUpdateStoreConfig = async (newConfig: StoreConfig) => {
-    setStoreConfig(newConfig);
+    const stampedConfig: StoreConfig = {
+      ...newConfig,
+      updatedAtMs: Date.now()
+    };
+    setStoreConfig(stampedConfig);
     try {
-      localStorage.setItem('honey_bakes_store_config', JSON.stringify(newConfig));
+      localStorage.setItem('honey_bakes_store_config', JSON.stringify(stampedConfig));
       const channel = new BroadcastChannel('honey_bakes_store_config_channel');
-      channel.postMessage(newConfig);
+      channel.postMessage(stampedConfig);
       channel.close();
     } catch (e) {}
 
-    if (db) {
+    // Always sync store hours through the server relay so customers on all devices
+    // receive updates immediately even when Firestore is at its limit.
+    relaySaveStoreConfig(stampedConfig).catch(() => {});
+
+    if (db && !isFirestoreInQuotaCooldown()) {
       try {
-        await setDoc(doc(db, 'settings', 'store_config'), sanitizeForFirestore(newConfig), { merge: true });
+        await setDoc(doc(db, 'settings', 'store_config'), sanitizeForFirestore(stampedConfig), { merge: true });
+        clearFirestoreQuotaCooldown();
       } catch (err) {
-        console.warn('Firestore store config save skipped:', err);
+        if (isFirestoreQuotaError(err)) markFirestoreQuotaExceeded();
+        console.warn('Firestore store config save skipped (synced via relay):', err);
       }
     }
   };
 
   useEffect(() => {
+    let unsubFirestore: (() => void) | null = null;
     if (db) {
       try {
-        const unsub = onSnapshot(doc(db, 'settings', 'store_config'), (snap) => {
-          if (snap.exists()) {
-            const data = snap.data() as StoreConfig;
-            if (data && data.openingTime && data.closingTime) {
-              setStoreConfig(data);
-              try {
-                localStorage.setItem('honey_bakes_store_config', JSON.stringify(data));
-              } catch (e) {}
+        unsubFirestore = onSnapshot(
+          doc(db, 'settings', 'store_config'),
+          (snap) => {
+            if (snap.exists()) {
+              const data = snap.data() as StoreConfig;
+              applyStoreConfigIfNewer(data);
+              if (data && data.openingTime && data.closingTime) {
+                relaySaveStoreConfig(data).catch(() => {});
+              }
             }
+          },
+          (error) => {
+            if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
+            console.warn('Firestore settings listener notice:', error?.message || error);
           }
-        });
-        return () => unsub();
+        );
       } catch (e) {
         console.warn('Firestore settings listener notice:', e);
       }
     }
+
     const channel = new BroadcastChannel('honey_bakes_store_config_channel');
     channel.onmessage = (event) => {
       if (event.data) {
-        setStoreConfig(event.data);
+        applyStoreConfigIfNewer(event.data as StoreConfig);
       }
     };
-    return () => channel.close();
+
+    const handleStorageConfig = (e: StorageEvent) => {
+      if (e.key === 'honey_bakes_store_config' && e.newValue) {
+        try {
+          applyStoreConfigIfNewer(JSON.parse(e.newValue) as StoreConfig);
+        } catch {}
+      }
+    };
+    window.addEventListener('storage', handleStorageConfig);
+
+    return () => {
+      if (unsubFirestore) unsubFirestore();
+      channel.close();
+      window.removeEventListener('storage', handleStorageConfig);
+    };
   }, []);
 
   // Periodic timer to re-evaluate store hours status every minute
@@ -638,6 +684,9 @@ export default function App() {
 
     const unsubscribeRelay = subscribeToOrderRelay((event) => {
       if (event.type === 'snapshot') {
+        if (event.storeConfig) {
+          applyStoreConfigIfNewer(event.storeConfig);
+        }
         if (event.deletedIds && event.deletedIds.length > 0) {
           event.deletedIds.forEach((id) => deletedOrderIdsRef.current.add(id));
           saveDeletedOrderIds(deletedOrderIdsRef.current);
@@ -647,6 +696,8 @@ export default function App() {
           saveOrdersToLocalStorage(next);
           return next;
         });
+      } else if (event.type === 'store_config') {
+        applyStoreConfigIfNewer(event.storeConfig);
       } else if (event.type === 'upsert') {
         deletedOrderIdsRef.current.delete(event.order.id);
         setOrders((prev) => {
