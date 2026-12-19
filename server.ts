@@ -154,9 +154,9 @@ function sanitizeStoreConfig(raw: unknown): StoredStoreConfig | null {
 
   const address = sanitizeString(rec.address, 250);
   const updatedAtMs =
-    typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
+    typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs) && rec.updatedAtMs > 0
       ? rec.updatedAtMs
-      : Date.now();
+      : 0;
 
   const clean: StoredStoreConfig = {
     openingTime,
