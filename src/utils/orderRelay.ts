@@ -1,4 +1,4 @@
-import type { Order, OrderStatus } from '../types';
+import type { Order, OrderStatus, StoreConfig } from '../types';
 
 const ORDERS_STORAGE_KEY = 'honey_bakes_orders';
 const DELETED_IDS_STORAGE_KEY = 'honey_bakes_deleted_order_ids';
@@ -8,10 +8,11 @@ const MAX_DELETED_IDS = 500;
 const QUOTA_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes before retrying Firestore after quota error
 
 export type OrderRelayEvent =
-  | { type: 'snapshot'; orders: Order[]; deletedIds?: string[] }
+  | { type: 'snapshot'; orders: Order[]; deletedIds?: string[]; storeConfig?: StoreConfig }
   | { type: 'upsert'; order: Order }
   | { type: 'delete'; id: string }
-  | { type: 'clear'; clearedIds?: string[] };
+  | { type: 'clear'; clearedIds?: string[] }
+  | { type: 'store_config'; storeConfig: StoreConfig };
 
 export function isFirestoreQuotaError(err: unknown): boolean {
   if (!err) return false;
@@ -206,7 +207,7 @@ export function listenOrdersBroadcast(onEvent: (event: OrderRelayEvent) => void)
 
 // --- Server Relay HTTP + SSE API ---
 
-export async function relayFetchOrders(): Promise<{ orders: Order[]; deletedIds: string[] } | null> {
+export async function relayFetchOrders(): Promise<{ orders: Order[]; deletedIds: string[]; storeConfig?: StoreConfig } | null> {
   try {
     const res = await fetch('/api/orders', { cache: 'no-store' });
     if (!res.ok) return null;
@@ -217,9 +218,23 @@ export async function relayFetchOrders(): Promise<{ orders: Order[]; deletedIds:
     return {
       orders: data.orders as Order[],
       deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
+      storeConfig: data.storeConfig as StoreConfig | undefined,
     };
   } catch {
     return null;
+  }
+}
+
+export async function relaySaveStoreConfig(config: StoreConfig): Promise<boolean> {
+  try {
+    const res = await fetch('/api/store-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 
@@ -305,6 +320,7 @@ export function subscribeToOrderRelay(onEvent: (event: OrderRelayEvent) => void)
         type: 'snapshot',
         orders: data.orders,
         deletedIds: data.deletedIds,
+        storeConfig: data.storeConfig,
       });
     }
   };
