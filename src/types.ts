@@ -91,5 +91,8 @@ export interface Order {
   coordinates?: { lat: number; lng: number };
   deliveryDistanceKm?: number;
   deliveryFee?: number;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  firestoreSynced?: boolean;
 }
 
