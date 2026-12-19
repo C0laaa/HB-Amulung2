@@ -51,9 +51,18 @@ interface StoredOrder {
   firestoreSynced?: boolean;
 }
 
+interface StoredStoreConfig {
+  openingTime: string;
+  closingTime: string;
+  isOpenManualOverride?: 'auto' | 'open' | 'closed';
+  address?: string;
+  updatedAtMs: number;
+}
+
 interface OrderStore {
   orders: StoredOrder[];
   deletedIds: string[];
+  storeConfig?: StoredStoreConfig;
 }
 
 function sortOrders(list: StoredOrder[]): StoredOrder[] {
@@ -84,7 +93,8 @@ function loadStore(): OrderStore {
     const deletedIds = Array.isArray(parsed.deletedIds)
       ? parsed.deletedIds.filter((x): x is string => typeof x === 'string').slice(-MAX_DELETED_IDS)
       : [];
-    return { orders: sortOrders(orders), deletedIds };
+    const storeConfig = sanitizeStoreConfig(parsed.storeConfig) || undefined;
+    return { orders: sortOrders(orders), deletedIds, storeConfig };
   } catch (err) {
     console.warn('Could not load backup order store, starting fresh:', err);
     return { orders: [], deletedIds: [] };
@@ -129,6 +139,33 @@ function sanitizeCoordinates(val: unknown): { lat: number; lng: number } | undef
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return undefined;
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return undefined;
   return { lat, lng };
+}
+
+function sanitizeStoreConfig(raw: unknown): StoredStoreConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const openingTime = sanitizeString(rec.openingTime, 32);
+  const closingTime = sanitizeString(rec.closingTime, 32);
+  if (!openingTime || !closingTime) return null;
+
+  const override = rec.isOpenManualOverride;
+  const isOpenManualOverride: 'auto' | 'open' | 'closed' =
+    override === 'open' || override === 'closed' ? override : 'auto';
+
+  const address = sanitizeString(rec.address, 250);
+  const updatedAtMs =
+    typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
+      ? rec.updatedAtMs
+      : Date.now();
+
+  const clean: StoredStoreConfig = {
+    openingTime,
+    closingTime,
+    isOpenManualOverride,
+    updatedAtMs,
+  };
+  if (address) clean.address = address;
+  return clean;
 }
 
 function sanitizeOrderInput(raw: unknown): StoredOrder | null {
@@ -292,6 +329,7 @@ async function startServer() {
         type: 'snapshot',
         orders: store.orders,
         deletedIds: store.deletedIds,
+        storeConfig: store.storeConfig,
       })}\n\n`
     );
 
@@ -315,7 +353,29 @@ async function startServer() {
     res.json({
       orders: sortOrders(store.orders),
       deletedIds: store.deletedIds,
+      storeConfig: store.storeConfig,
     });
+  });
+
+  // Fetch / update store hours & config (cross-device even when Firestore is at limit)
+  app.get('/api/store-config', (_req: Request, res: Response) => {
+    res.json({ storeConfig: store.storeConfig || null });
+  });
+
+  app.post('/api/store-config', (req: Request, res: Response) => {
+    const clean = sanitizeStoreConfig(req.body);
+    if (!clean) {
+      res.status(400).json({ error: 'Invalid store config payload' });
+      return;
+    }
+
+    if (!store.storeConfig || clean.updatedAtMs >= store.storeConfig.updatedAtMs) {
+      store.storeConfig = clean;
+      persistStore();
+      broadcast({ type: 'store_config', storeConfig: clean });
+    }
+
+    res.json({ ok: true, storeConfig: store.storeConfig });
   });
 
   // Submit / upsert a single order
