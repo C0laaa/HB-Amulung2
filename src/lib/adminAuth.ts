@@ -23,11 +23,54 @@ export function getLocalAdminCredentials(): AdminCredentials {
 }
 
 /**
+ * Ensures that the admin user and password documents exist in Firestore database
+ * across settings, admins, and users collections.
+ */
+export async function seedAdminCredentialsInDatabase(
+  username = DEFAULT_USERNAME,
+  password = DEFAULT_PASSWORD
+): Promise<AdminCredentials> {
+  const creds: AdminCredentials = {
+    username,
+    password,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (!db) {
+    return creds;
+  }
+
+  try {
+    const payload = {
+      ...creds,
+      role: 'admin',
+      email: `${username}@honeybakes.com`,
+    };
+
+    // 1. settings/admin_credentials
+    await setDoc(doc(db, 'settings', 'admin_credentials'), payload, { merge: true });
+
+    // 2. admins/admin
+    await setDoc(doc(db, 'admins', username), payload, { merge: true });
+
+    // 3. users/admin
+    await setDoc(doc(db, 'users', username), payload, { merge: true });
+
+    localStorage.setItem(LOCAL_KEY_USER, username);
+    localStorage.setItem(LOCAL_KEY_PASS, password);
+  } catch (err) {
+    console.warn('Could not seed admin credentials to Firestore:', err);
+  }
+
+  return creds;
+}
+
+/**
  * Fetch latest admin credentials from Firestore if online, otherwise fallback to localStorage
  */
 export async function getAdminCredentials(): Promise<AdminCredentials> {
   const localCreds = getLocalAdminCredentials();
-  
+
   if (!db) {
     return localCreds;
   }
@@ -47,6 +90,9 @@ export async function getAdminCredentials(): Promise<AdminCredentials> {
           updatedAt: data.updatedAt,
         };
       }
+    } else {
+      // Document does not exist in database yet -> seed it now
+      return await seedAdminCredentialsInDatabase(localCreds.username, localCreds.password);
     }
   } catch (err) {
     console.warn('Could not fetch cloud admin credentials, using local:', err);
@@ -105,25 +151,9 @@ export async function updateAdminCredentials(
     throw new Error('Password cannot be blank');
   }
 
-  const updated: AdminCredentials = {
-    username: cleanUser,
-    password: cleanPass,
-    updatedAt: new Date().toISOString(),
-  };
-
-  // 1. Save to localStorage
-  localStorage.setItem(LOCAL_KEY_USER, cleanUser);
-  localStorage.setItem(LOCAL_KEY_PASS, cleanPass);
-
-  // 2. Save to Firestore doc settings/admin_credentials
-  if (db) {
-    try {
-      const credRef = doc(db, 'settings', 'admin_credentials');
-      await setDoc(credRef, updated, { merge: true });
-    } catch (err) {
-      console.error('Failed to sync new admin credentials to Firestore:', err);
-    }
-  }
-
-  return updated;
+  return await seedAdminCredentialsInDatabase(cleanUser, cleanPass);
 }
+
+// Note: Removed automatic seeding on module load to avoid burning Firestore write quota on every page visit.
+// Admin credentials are seeded only when explicitly updated or when missing during admin login.
+
