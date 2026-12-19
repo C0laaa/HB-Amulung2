@@ -58,6 +58,7 @@ export interface StoreConfig {
   closingTime: string; // e.g. "9:00 PM"
   isOpenManualOverride?: 'auto' | 'open' | 'closed';
   address?: string;
+  updatedAtMs?: number;
 }
 
 export type OrderStatus = 'Pending' | 'Preparing' | 'Ready' | 'Out for Delivery' | 'Completed' | 'Cancelled';
